@@ -1,0 +1,100 @@
+Header
+  - name := Zip_worker
+/*
+  Active object worker for parallel LZ4-style block compression (-cop).
+*/
+  - include := `
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LZ_HASH_BITS 14
+#define LZ_HASH_SIZE (1 << LZ_HASH_BITS)
+
+static size_t lzip_compress_block(const uint8_t *src, size_t len, uint8_t *dst) {
+  if (len < 16) { memcpy(dst, src, len); return len; }
+  uint32_t htab[LZ_HASH_SIZE];
+  memset(htab, 0, sizeof(htab));
+
+  size_t ip = 0, anchor = 0, op = 0;
+  size_t limit = len - 12;
+
+  while (ip < limit) {
+    uint32_t seq = *(const uint32_t*)(src + ip);
+    uint32_t h = (seq * 2654435761U) >> (32 - LZ_HASH_BITS);
+    size_t ref = htab[h];
+    htab[h] = (uint32_t)ip;
+
+    if (ref < ip && (ip - ref) < 65535 && *(const uint32_t*)(src + ref) == seq) {
+      // Match found: extend match
+      size_t mlen = 4;
+      while (ip + mlen < len - 5 && src[ref + mlen] == src[ip + mlen]) mlen++;
+
+      size_t lit_len = ip - anchor;
+      uint8_t *tok = &dst[op++];
+      *tok = (uint8_t)(((lit_len < 15 ? lit_len : 15) << 4) | (mlen - 4 < 15 ? mlen - 4 : 15));
+      if (lit_len >= 15) {
+        size_t l = lit_len - 15;
+        while (l >= 255) { dst[op++] = 255; l -= 255; }
+        dst[op++] = (uint8_t)l;
+      }
+      memcpy(dst + op, src + anchor, lit_len);
+      op += lit_len;
+
+      uint16_t off = (uint16_t)(ip - ref);
+      dst[op++] = (uint8_t)(off & 0xFF);
+      dst[op++] = (uint8_t)(off >> 8);
+
+      if (mlen - 4 >= 15) {
+        size_t m = (mlen - 4) - 15;
+        while (m >= 255) { dst[op++] = 255; m -= 255; }
+        dst[op++] = (uint8_t)m;
+      }
+      ip += mlen;
+      anchor = ip;
+    } else {
+      ip++;
+    }
+  }
+  size_t rem = len - anchor;
+  dst[op++] = (uint8_t)((rem < 15 ? rem : 15) << 4);
+  if (rem >= 15) {
+    size_t l = rem - 15;
+    while (l >= 255) { dst[op++] = 255; l -= 255; }
+    dst[op++] = (uint8_t)l;
+  }
+  memcpy(dst + op, src + anchor, rem);
+  op += rem;
+  return op;
+}
+
+static void lzip_compress_slice(const uint8_t *src, int start, int end, long long *out_in, long long *out_out) {
+  const size_t BLK = 262144; // 256 KB blocks
+  uint8_t *dst = (uint8_t*)malloc(BLK + (BLK / 16) + 64);
+  size_t pos = (size_t)start;
+  size_t total_o = 0;
+  while (pos < (size_t)end) {
+    size_t blen = ((size_t)end - pos < BLK) ? ((size_t)end - pos) : BLK;
+    total_o += lzip_compress_block(src + pos, blen, dst);
+    pos += blen;
+  }
+  free(dst);
+  *out_in = (long long)(end - start);
+  *out_out = (long long)total_o;
+}
+`;
+
+Inherit
+  - parent_clone:Clone := Clone
+
+Public
+
+  - new:Self <- clone
+
+  - compress (src:Pointer, s0, s1:Int) reply red:Zip_reducer <-
+  ( + ib, ob:Int
+    `long long lib = 0, lob = 0; lzip_compress_slice((const uint8_t*)@src, (int)@s0, (int)@s1, &lib, &lob);`
+    ib := `lib`:(Int)
+    ob := `lob`:(Int)
+    red.done (ib, ob)
+  )

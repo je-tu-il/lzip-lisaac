@@ -1,0 +1,96 @@
+Header
+  + name := Lzip
+/*
+  lzip - Hyper-fast parallel LZ4-style compressor in LisaacOmega (-cop).
+  Usage: lzip <file>
+*/
+  - include := `
+#include <stdio.h>
+#include <stdlib.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+static uint8_t* lzip_read_all(const char *path, size_t *out_sz) {
+#ifdef _WIN32
+  HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+  if (h == INVALID_HANDLE_VALUE) return NULL;
+  LARGE_INTEGER fsz;
+  if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart <= 0) { CloseHandle(h); return NULL; }
+  size_t sz = (size_t)fsz.QuadPart;
+  uint8_t *buf = (uint8_t*)malloc(sz);
+  DWORD nr = 0;
+  ReadFile(h, buf, (DWORD)sz, &nr, NULL);
+  CloseHandle(h);
+  *out_sz = nr;
+  return buf;
+#else
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  long lsz = ftell(f);
+  if (lsz <= 0) { fclose(f); return NULL; }
+  size_t sz = (size_t)lsz;
+  fseek(f, 0, SEEK_SET);
+  uint8_t *buf = (uint8_t*)malloc(sz);
+  sz = fread(buf, 1, sz, f);
+  fclose(f);
+  *out_sz = sz;
+  return buf;
+#endif
+}
+`;
+
+Insert
+  - parent_system_io:System_io := System_io
+
+Public
+
+  - main <-
+  ( + path:String
+    + p_ext:C_array Char
+    + sz, workers, slice, s0, s1:Int
+    + buf:Pointer
+    + t_start:Real64
+    + red:Zip_reducer
+    + w:Zip_worker
+    + ws:Array Zip_worker
+    if (Command_args.upper < 1) then {
+      "Usage: lzip <file>".println
+      System.exit 1
+    }
+    path := Command_args.at 1
+    p_ext := path.to_external
+    `
+    size_t f_sz = 0;
+    uint8_t *f_buf = lzip_read_all(@p_ext, &f_sz);
+    `
+    buf := `(void*)f_buf`:(Pointer)
+    sz := `(int)f_sz`:(Int)
+    if (buf = NULL) then {
+      "Error: cannot open file".println
+      System.exit 1
+    }
+    workers := 8
+    ws := Array Zip_worker.create_with_capacity workers
+    from 0 to (workers - 1) do { k:Int
+      ws.add_last (Zip_worker.new)
+    }
+    `
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    double ts = (double)now.QuadPart / (double)freq.QuadPart;
+    `
+    t_start := `ts`:(Real64)
+    red := Zip_reducer.new
+    red.init workers start t_start
+    slice := sz / workers
+    from 0 to (workers - 1) do { k:Int
+      s0 := k * slice
+      if (k = workers - 1) then { s1 := sz; } else { s1 := (k + 1) * slice; }
+      w := ws.at k
+      w.compress (buf, s0, s1) reply red
+    }
+  )

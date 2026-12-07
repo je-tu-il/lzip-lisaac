@@ -1,0 +1,55 @@
+Header
+  - name := Zip_reducer
+/*
+  Active object that collects compressed block sizes and prints throughput.
+*/
+  - include := `
+#include <stdio.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+`;
+
+Inherit
+  - parent_clone:Clone := Clone
+
+Private
+
+  + remaining:Int
+  + total_in:Int
+  + total_out:Int
+  + t_start:Real64
+
+Public
+
+  - new:Self <- clone
+
+  - init (workers:Int) start ts:Real64 <-
+  ( remaining := workers
+    total_in := 0
+    total_out := 0
+    t_start := ts
+  )
+
+  - done (in_b, out_b:Int) <-
+  ( + ts:Real64
+    + ti, to:Int
+    remaining := remaining - 1
+    total_in := total_in + in_b
+    total_out := total_out + out_b
+    if (remaining = 0) then {
+      ts := t_start
+      ti := total_in
+      to := total_out
+      `
+      LARGE_INTEGER freq, now;
+      QueryPerformanceFrequency(&freq);
+      QueryPerformanceCounter(&now);
+      double dt = ((double)now.QuadPart / (double)freq.QuadPart) - @ts;
+      double mb_s = ((double)@ti / (1024.0 * 1024.0)) / dt;
+      printf("lzip (LisaacOmega -cop, 8 workers): %d -> %d bytes (%.1f%%) in %.2f ms (%.1f MB/s)\n",
+             (int)@ti, (int)@to, @ti > 0 ? (100.0 * @to / @ti) : 0.0, dt * 1000.0, mb_s);
+      `
+    }
+  )
